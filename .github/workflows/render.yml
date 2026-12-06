@@ -1,0 +1,208 @@
+name: Blender Render
+
+on:
+  workflow_dispatch:
+    inputs:
+      scene_file:
+        description: "렌더링할 파일 (.blend 또는 장면 스크립트 .py)"
+        required: true
+        default: "episodes/ep00_test.py"
+      frame_start:
+        description: "시작 프레임 (비워 두면 파일 설정 사용)"
+        required: false
+        default: ""
+      frame_end:
+        description: "끝 프레임 (비워 두면 파일 설정 사용)"
+        required: false
+        default: ""
+      chunks:
+        description: "나눠서 동시에 렌더링할 작업 수 (1~20)"
+        required: true
+        default: "4"
+      engine:
+        description: "렌더 엔진"
+        type: choice
+        options:
+          - EEVEE
+          - CYCLES
+        default: EEVEE
+      cycles_samples:
+        description: "Cycles 샘플 수 (CYCLES일 때만)"
+        required: false
+        default: "64"
+      blender_version:
+        description: "Blender 버전 (.blend는 작업한 버전과 같게)"
+        required: true
+        default: "5.3.0"
+
+permissions:
+  contents: write
+
+env:
+  SCENE: ${{ inputs.scene_file }}
+  BLENDER_VERSION: ${{ inputs.blender_version }}
+
+jobs:
+  plan:
+    name: 프레임 나누기
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      start: ${{ steps.plan.outputs.start }}
+      end: ${{ steps.plan.outputs.end }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Blender 캐시
+        uses: actions/cache@v4
+        with:
+          path: ~/blender
+          key: blender-${{ inputs.blender_version }}-linux-x64
+
+      - name: Blender 설치
+        run: |
+          if [ ! -x "$HOME/blender/blender" ]; then
+            URL="https://download.blender.org/release/Blender${BLENDER_VERSION%.*}/blender-${BLENDER_VERSION}-linux-x64.tar.xz"
+            curl -fL "$URL" -o /tmp/blender.tar.xz || { echo "::error::Blender ${BLENDER_VERSION}을 내려받지 못했습니다. 버전 번호를 확인하세요."; exit 1; }
+            mkdir -p "$HOME/blender"
+            tar -xJf /tmp/blender.tar.xz -C "$HOME/blender" --strip-components=1
+          fi
+          echo "$HOME/blender" >> "$GITHUB_PATH"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb libgl1 libegl1 libgl1-mesa-dri libxi6 libxxf86vm1 libxfixes3 libxrender1 libxkbcommon0 libsm6
+
+      - name: 장면 준비
+        run: |
+          if [ ! -f "$SCENE" ]; then echo "::error::파일이 없습니다: $SCENE"; exit 1; fi
+          if [[ "$SCENE" == *.py ]]; then
+            blender -b --factory-startup -P "$SCENE" -- "$GITHUB_WORKSPACE/_scene.blend"
+            echo "BLEND=$GITHUB_WORKSPACE/_scene.blend" >> "$GITHUB_ENV"
+          else
+            echo "BLEND=$SCENE" >> "$GITHUB_ENV"
+          fi
+
+      - name: 프레임 범위 계산
+        id: plan
+        env:
+          FS: ${{ inputs.frame_start }}
+          FE: ${{ inputs.frame_end }}
+          CHUNKS: ${{ inputs.chunks }}
+        run: |
+          if [ -z "$FS" ] || [ -z "$FE" ]; then
+            OUT=$(blender -b "$BLEND" --python-expr "import bpy; s=bpy.context.scene; print('RANGE', s.frame_start, s.frame_end)" 2>/dev/null | grep '^RANGE' || true)
+            if [ -z "$OUT" ]; then echo "::error::프레임 범위를 읽지 못했습니다. 직접 입력하세요."; exit 1; fi
+            read -r _ FS_FILE FE_FILE <<< "$OUT"
+            FS=${FS:-$FS_FILE}; FE=${FE:-$FE_FILE}
+          fi
+          echo "렌더링 범위: $FS ~ $FE"
+          python3 - "$FS" "$FE" "$CHUNKS" >> "$GITHUB_OUTPUT" <<'PY'
+          import json, sys
+          s, e, n = (int(x) for x in sys.argv[1:4])
+          if e < s:
+              sys.exit("끝 프레임이 시작 프레임보다 작습니다.")
+          total = e - s + 1
+          n = max(1, min(n, 20, total))
+          size = -(-total // n)
+          ranges, cur = [], s
+          while cur <= e:
+              ranges.append({"start": cur, "end": min(cur + size - 1, e)})
+              cur += size
+          print("matrix=" + json.dumps({"include": ranges}))
+          print(f"start={s}")
+          print(f"end={e}")
+          PY
+
+  render:
+    name: 렌더링 ${{ matrix.start }}-${{ matrix.end }}
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Blender 캐시
+        uses: actions/cache@v4
+        with:
+          path: ~/blender
+          key: blender-${{ inputs.blender_version }}-linux-x64
+
+      - name: Blender 설치
+        run: |
+          if [ ! -x "$HOME/blender/blender" ]; then
+            URL="https://download.blender.org/release/Blender${BLENDER_VERSION%.*}/blender-${BLENDER_VERSION}-linux-x64.tar.xz"
+            curl -fL "$URL" -o /tmp/blender.tar.xz
+            mkdir -p "$HOME/blender"
+            tar -xJf /tmp/blender.tar.xz -C "$HOME/blender" --strip-components=1
+          fi
+          echo "$HOME/blender" >> "$GITHUB_PATH"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb libgl1 libegl1 libgl1-mesa-dri libxi6 libxxf86vm1 libxfixes3 libxrender1 libxkbcommon0 libsm6
+
+      - name: 장면 준비
+        run: |
+          if [[ "$SCENE" == *.py ]]; then
+            blender -b --factory-startup -P "$SCENE" -- "$GITHUB_WORKSPACE/_scene.blend"
+            echo "BLEND=$GITHUB_WORKSPACE/_scene.blend" >> "$GITHUB_ENV"
+          else
+            echo "BLEND=$SCENE" >> "$GITHUB_ENV"
+          fi
+
+      - name: 프레임 렌더링
+        env:
+          ENGINE: ${{ inputs.engine }}
+          CYCLES_SAMPLES: ${{ inputs.cycles_samples }}
+          LIBGL_ALWAYS_SOFTWARE: "1"
+        run: |
+          mkdir -p frames
+          xvfb-run -a -s "-screen 0 1920x1080x24" \
+            blender -b "$BLEND" \
+              -P render/render_settings.py \
+              -o "$GITHUB_WORKSPACE/frames/frame_#####" -F PNG \
+              -s ${{ matrix.start }} -e ${{ matrix.end }} -a
+          COUNT=$(ls frames/*.png 2>/dev/null | wc -l)
+          EXPECTED=$(( ${{ matrix.end }} - ${{ matrix.start }} + 1 ))
+          echo "렌더링된 프레임: $COUNT / $EXPECTED"
+          [ "$COUNT" -eq "$EXPECTED" ] || { echo "::error::프레임 수가 맞지 않습니다."; exit 1; }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frames-${{ matrix.start }}
+          path: frames/
+          retention-days: 1
+
+  encode:
+    name: MP4 만들기
+    needs: [plan, render]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: frames-*
+          path: frames
+          merge-multiple: true
+
+      - name: 영상 합치기
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          NAME=$(basename "$SCENE"); NAME="${NAME%.*}"
+          echo "NAME=$NAME" >> "$GITHUB_ENV"
+          ffmpeg -y -framerate 30 -start_number ${{ needs.plan.outputs.start }} \
+            -i frames/frame_%05d.png \
+            -c:v libx264 -pix_fmt yuv420p -crf 18 -preset slow -movflags +faststart \
+            "${NAME}.mp4"
+
+      - name: Releases에 올리기
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "render-${NAME}-${{ github.run_number }}" "${NAME}.mp4" \
+            --repo "${{ github.repository }}" \
+            --title "${NAME} 렌더 #${{ github.run_number }}" \
+            --notes "프레임 ${{ needs.plan.outputs.start }}-${{ needs.plan.outputs.end }}, ${{ inputs.engine }}, Blender ${BLENDER_VERSION}"
